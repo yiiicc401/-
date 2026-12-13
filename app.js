@@ -22,6 +22,11 @@ const state = {
   tickers: {},      // sym -> { price, change }
   longSignal: {},   // sym -> analysis result
   candles: [],      // 目前圖表的 K 線
+  cur: store.get('cur', 'TWD'),          // 顯示幣別：USDT 或 TWD
+  twd: store.get('twdRate', 32),          // 1 USD 兌台幣
+  rateTime: store.get('twdRateTime', 0),
+  manualRate: store.get('manualRate', null),
+  alerts: store.get('alerts', []),        // { id, sym, dir: above|below|change, val, active, firedAt, firedPrice }
   restBase: null,
   ws: null, wsIdx: 0, wsRetry: 0,
 };
@@ -54,6 +59,7 @@ async function tickers24h(syms) {
   for (const d of data) {
     const sym = d.symbol.slice(0, -QUOTE.length);
     state.tickers[sym] = { price: +d.lastPrice, change: +d.priceChangePercent };
+    checkAlerts(sym);
   }
 }
 
@@ -179,12 +185,15 @@ function analyze(candles, { fast, slow, horizon }) {
 }
 
 /* ================= 格式化 ================= */
-function fmt(p) {
+const rate = () => (state.cur === 'TWD' ? state.twd : 1);
+const curLabel = () => (state.cur === 'TWD' ? 'TWD' : 'USDT');
+function fmt(p) { // 輸入一律是 USDT，依目前幣別換算後顯示
   if (p == null || !isFinite(p)) return '—';
+  p *= rate();
   const d = p >= 1000 ? 2 : p >= 1 ? 4 : p >= 0.01 ? 5 : 8;
   return p.toLocaleString('en-US', { minimumFractionDigits: Math.min(d, 2), maximumFractionDigits: d });
 }
-const money = v => (v == null || !isFinite(v) ? '—' : v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+const money = v => (v == null || !isFinite(v) ? '—' : (v * rate()).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
 const pct = v => (v == null || !isFinite(v) ? '—' : (v >= 0 ? '+' : '') + v.toFixed(2) + '%');
 const cl = v => (v > 0 ? 'up' : v < 0 ? 'down' : 'muted');
 const esc = s => String(s).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
@@ -206,7 +215,7 @@ function renderWatch() {
 }
 function updateWatchRow(sym, prev) {
   const tr = document.querySelector(`#watch-table tr[data-sym="${sym}"]`);
-  if (!tr) return;
+  if (!tr || !state.tickers[sym]) return;
   const t = state.tickers[sym];
   const px = tr.children[1];
   px.textContent = fmt(t.price);
@@ -255,7 +264,7 @@ $('#tf').addEventListener('click', e => {
 let detailToken = 0;
 async function loadDetail() {
   const sym = state.selected, token = ++detailToken;
-  $('#detail-title').textContent = sym ? `${sym} / ${QUOTE}` : '—';
+  $('#detail-title').textContent = sym ? `${sym} / ${curLabel()}` : '—';
   if (!sym) return;
   try {
     const [chartC, hourly, daily] = await Promise.all([
@@ -432,7 +441,7 @@ $('#hold-form').addEventListener('submit', async e => {
   const qty = parseFloat($('#hold-qty').value), cost = parseFloat($('#hold-cost').value);
   if (!(qty > 0) || !(cost >= 0)) { alert('請輸入正確的數量與成本'); return; }
   if (!(await addSymbol(sym))) return;
-  state.holdings[sym] = { qty, cost }; store.set('holdings', state.holdings);
+  state.holdings[sym] = { qty, cost: cost / rate() }; store.set('holdings', state.holdings);
   e.target.reset(); renderHoldings();
 });
 $('#hold-table').addEventListener('click', e => {
@@ -455,6 +464,8 @@ function connectWS() {
       const sym = data.s.slice(0, -QUOTE.length), prev = state.tickers[sym]?.price;
       state.tickers[sym] = { price: +data.c, change: ((+data.c - +data.o) / +data.o) * 100 };
       updateWatchRow(sym, prev);
+      checkAlerts(sym);
+      scheduleAlertsRender();
       if (sym === state.selected) renderDetailPrice();
       if (state.holdings[sym]) scheduleHoldings();
     } else if (data.e === 'kline' && data.s === state.selected + QUOTE && data.k.i === state.tf) {
@@ -493,11 +504,153 @@ async function refreshAllSignals() {
   for (const s of state.watch) await refreshLongSignal(s);
 }
 
+/* ================= 台幣計價 ================= */
+async function loadRate() {
+  if (state.manualRate) { state.twd = state.manualRate; renderRateInfo(); return; }
+  try {
+    const j = await (await fetch('https://open.er-api.com/v6/latest/USD')).json();
+    if (j.rates && j.rates.TWD > 0) {
+      state.twd = j.rates.TWD; state.rateTime = Date.now();
+      store.set('twdRate', state.twd); store.set('twdRateTime', state.rateTime);
+      if (state.cur === 'TWD') rerenderAll();
+    }
+  } catch { /* 沿用上次的匯率 */ }
+  renderRateInfo();
+}
+function renderRateInfo() {
+  const t = state.rateTime ? new Date(state.rateTime) : null;
+  $('#rate-info').textContent = `1 USD ≈ ${state.twd.toFixed(2)} TWD` +
+    (state.manualRate ? '（手動）' : t ? `（${t.getMonth() + 1}/${t.getDate()} ${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}）` : '（預設值）');
+}
+$('#rate-info').addEventListener('click', () => {
+  const v = prompt('手動設定 1 美元兌台幣匯率（留空 = 自動抓取最新匯率）', state.manualRate ?? '');
+  if (v === null) return;
+  const n = parseFloat(v);
+  state.manualRate = n > 0 ? n : null; store.set('manualRate', state.manualRate);
+  if (state.manualRate) state.twd = n;
+  loadRate(); rerenderAll();
+});
+$('#cur-toggle').addEventListener('click', e => {
+  const b = e.target.closest('button[data-cur]'); if (!b) return;
+  state.cur = b.dataset.cur; store.set('cur', state.cur); applyCurrency();
+});
+function applyCurrency() {
+  document.querySelectorAll('#cur-toggle button').forEach(x => x.classList.toggle('on', x.dataset.cur === state.cur));
+  document.querySelectorAll('.cur').forEach(x => (x.textContent = curLabel()));
+  $('#hold-cost').placeholder = `平均成本 (${curLabel()})`;
+  updateAlertPlaceholder();
+  rerenderAll();
+}
+function rerenderAll() {
+  renderWatch(); renderHoldings(); renderAlerts(); renderRateInfo();
+  if (state.selected) $('#detail-title').textContent = `${state.selected} / ${curLabel()}`;
+  if (state.candles.length) { renderDetailPrice(); drawChart(); }
+  if (state.hourly && state.daily) renderAnalysis();
+}
+
+/* ================= 價格通知 ================= */
+function updateAlertPlaceholder() {
+  $('#alert-val').placeholder = $('#alert-dir').value === 'change' ? '漲跌幅 %' : `價格 (${curLabel()})`;
+}
+$('#alert-dir').addEventListener('change', updateAlertPlaceholder);
+
+function alertText(a) {
+  if (a.dir === 'change') return `24h 漲跌幅超過 ±${a.val}%`;
+  return `價格${a.dir === 'above' ? '漲到 ≥' : '跌到 ≤'} ${fmt(a.val)} ${curLabel()}`;
+}
+function alertHit(a, t) {
+  if (!t) return false;
+  if (a.dir === 'above') return t.price >= a.val;
+  if (a.dir === 'below') return t.price <= a.val;
+  return Math.abs(t.change) >= a.val;
+}
+function checkAlerts(sym) {
+  const t = state.tickers[sym]; let fired = false;
+  for (const a of state.alerts) {
+    if (a.sym !== sym || !a.active || !alertHit(a, t)) continue;
+    a.active = false; a.firedAt = Date.now(); a.firedPrice = t.price; fired = true;
+    notify(`🔔 ${sym} 價格通知`, `${alertText(a)} 已觸發，現價 ${fmt(t.price)} ${curLabel()}（24h ${pct(t.change)}）`);
+  }
+  if (fired) { store.set('alerts', state.alerts); renderAlerts(); }
+}
+
+let audioCtx = null;
+function beep() {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    [0, 0.25].forEach(d => {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.frequency.value = 880; o.connect(g); g.connect(audioCtx.destination);
+      g.gain.setValueAtTime(0.15, audioCtx.currentTime + d);
+      g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + d + 0.2);
+      o.start(audioCtx.currentTime + d); o.stop(audioCtx.currentTime + d + 0.2);
+    });
+  } catch { /* 瀏覽器不支援音效 */ }
+}
+function notify(title, body) {
+  beep();
+  const el = document.createElement('div');
+  el.className = 'toast'; el.innerHTML = `<b>${esc(title)}</b>${esc(body)}`;
+  el.addEventListener('click', () => el.remove());
+  $('#toasts').appendChild(el);
+  setTimeout(() => el.remove(), 15000);
+  if ('Notification' in window && Notification.permission === 'granted') {
+    try { new Notification(title, { body }); } catch { /* 部分手機瀏覽器只支援 Service Worker 通知 */ }
+  }
+  if (document.hidden) document.title = '🔔 ' + document.title.replace(/^🔔 /, '');
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) document.title = document.title.replace(/^🔔 /, ''); });
+
+function renderAlerts() {
+  const tb = $('#alert-table tbody');
+  tb.innerHTML = state.alerts.length ? state.alerts.map(a => {
+    const t = state.tickers[a.sym] || {};
+    const f = a.firedAt ? new Date(a.firedAt) : null;
+    const status = a.active ? '<span class="st-on">● 監控中</span>'
+      : `<span class="st-done">✓ 已觸發</span> <span class="muted">${f.getMonth() + 1}/${f.getDate()} ${String(f.getHours()).padStart(2, '0')}:${String(f.getMinutes()).padStart(2, '0')} @ ${fmt(a.firedPrice)}</span>`;
+    return `<tr><td><b>${a.sym}</b></td><td>${alertText(a)}</td>
+      <td>${fmt(t.price)} <span class="${cl(t.change)}">${pct(t.change)}</span></td>
+      <td>${status}</td>
+      <td>${a.active ? '' : `<button class="link" data-re="${a.id}">重新啟用</button>`}<button class="x" data-adel="${a.id}" title="刪除">✕</button></td></tr>`;
+  }).join('') : '<tr><td colspan="5" class="muted" style="text-align:center">尚未設定通知，例如：BTC 價格跌到 ≤ 某個價位時提醒我</td></tr>';
+}
+let alertsTimer = null;
+function scheduleAlertsRender() { if (!alertsTimer && state.alerts.length) alertsTimer = setTimeout(() => { alertsTimer = null; renderAlerts(); }, 1000); }
+
+$('#alert-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const sym = $('#alert-sym').value.trim().toUpperCase().replace(/USDT$/, '');
+  const dir = $('#alert-dir').value, raw = parseFloat($('#alert-val').value);
+  if (!(raw > 0)) { alert('請輸入大於 0 的數值'); return; }
+  if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
+  beep(); // 在使用者點擊時先啟用音效，之後才能自動播放
+  if (!(await addSymbol(sym))) return;
+  const a = { id: Date.now().toString(36), sym, dir, val: dir === 'change' ? raw : raw / rate(), active: true };
+  if (alertHit(a, state.tickers[sym])) {
+    alert(`目前 ${sym} 已經符合「${alertText(a)}」，請設定一個尚未達到的條件。`);
+    return;
+  }
+  state.alerts.push(a); store.set('alerts', state.alerts);
+  $('#alert-val').value = '';
+  renderAlerts();
+});
+$('#alert-table').addEventListener('click', e => {
+  const re = e.target.closest('[data-re]'), del = e.target.closest('[data-adel]');
+  if (re) {
+    const a = state.alerts.find(x => x.id === re.dataset.re);
+    if (alertHit(a, state.tickers[a.sym])) { alert('目前仍符合條件，重新啟用會立刻再觸發；請先刪除後設定新的價位。'); return; }
+    a.active = true; delete a.firedAt; delete a.firedPrice;
+  }
+  if (del) state.alerts = state.alerts.filter(x => x.id !== del.dataset.adel);
+  if (re || del) { store.set('alerts', state.alerts); renderAlerts(); }
+});
+
 /* ================= 啟動 ================= */
 (async function init() {
   // 持倉中的幣種也一併放進自選清單
-  for (const s of Object.keys(state.holdings)) if (!state.watch.includes(s)) state.watch.push(s);
-  renderWatch(); renderHoldings();
+  for (const s of [...Object.keys(state.holdings), ...state.alerts.map(a => a.sym)]) if (!state.watch.includes(s)) state.watch.push(s);
+  applyCurrency();
+  loadRate();
   try { await tickers24h(state.watch); } catch (e) { setConn(false); }
   renderWatch(); renderHoldings();
   loadDetail();
@@ -505,4 +658,10 @@ async function refreshAllSignals() {
   refreshAllSignals();
   setInterval(() => { if (state.selected) loadDetail(); }, 60_000);       // 每分鐘重算建議與預測
   setInterval(refreshAllSignals, 10 * 60_000);                             // 每 10 分鐘更新清單訊號
+  setInterval(loadRate, 30 * 60_000);                                      // 每 30 分鐘更新匯率
+  // 即時串流斷線時改用輪詢，確保通知仍會觸發
+  setInterval(async () => {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) return;
+    try { await tickers24h(state.watch); state.watch.forEach(s => updateWatchRow(s)); renderDetailPrice(); renderHoldings(); renderAlerts(); } catch { /* 下次再試 */ }
+  }, 15_000);
 })();
